@@ -168,9 +168,7 @@ class FLServer:
                 random_state=self.config.seed,
             )
             r["bytes_received"] = bytes_received
-            # upload = compressed bytes actually sent by client
             r["upload_bytes"] = bytes_received
-            # download = full global model broadcast by server to this client
             r["download_bytes"] = model_numel * (
                 2 if getattr(self.config, "use_fp16_download", False) else 4
             )
@@ -182,7 +180,7 @@ class FLServer:
                 nnz = int(mask.sum().item())
                 bytes_received = nnz * 8
                 r["bytes_received"] = bytes_received
-                r["upload_bytes"] = bytes_received  # compressed sparse upload
+                r["upload_bytes"] = bytes_received
                 r["download_bytes"] = model_numel * 4
                 payload = {
                     "values": sparse_delta,
@@ -201,11 +199,15 @@ class FLServer:
                     layer_slices=layer_slices,
                     error_buffer_tiers=error_buffer_tiers,
                     k_ratio_override=r.get("k_override"),
+                    retained_count=r.get("retained_count"),
                 )
+                if r.get("record_sparse_count"):
+                    indices = payload["indices"]
+                    if indices is None or payload["values"].dtype != torch.float32:
+                        raise ValueError("Replay requires sparse FP32 payloads.")
+                    r["actual_retained_count"] = indices.numel()
                 r["bytes_received"] = payload["bytes_transmitted"]
-                # upload = compressed top-k bytes actually sent by client
                 r["upload_bytes"] = payload["bytes_transmitted"]
-                # download = full global model broadcast by server to this client
                 r["download_bytes"] = model_numel * (
                     2 if getattr(self.config, "use_fp16_download", False) else 4
                 )
@@ -222,6 +224,28 @@ class FLServer:
             elif payload.get("values") is not None:
                 active_mask.fill_(True)
         return agg_delta
+
+    def _validate_retained_counts(self, results, model_numel, dropped):
+        counts = [result.get("retained_count") for result in results]
+        if all(count is None for count in counts):
+            return
+        if dropped or any(
+            type(count) is not int or not 1 <= count < model_numel for count in counts
+        ):
+            raise ValueError("Exact allocation requires a valid retained count for every client.")
+
+        config = self.config
+        if (
+            not config.include_tier3_in_aggregation
+            or config.use_tier3_sync
+            or config.use_fp16_upload
+            or config.use_layerwise_topk
+            or config.error_feedback_tier_aware
+            or config.fedzip_actual_mode
+            or config.fedsparse_sparsify_upload
+            or any(result.get("k_override") is not None for result in results)
+        ):
+            raise ValueError("Unsupported aggregation settings for exact allocation.")
 
     def aggregate(
         self,
@@ -244,6 +268,7 @@ class FLServer:
             )
         ]
         dropped = len(client_results) - len(clean)
+        self._validate_retained_counts(client_results, model_numel, dropped)
         if dropped > 0:
             print(f"  [warn] dropped {dropped} client(s) with NaN/Inf updates")
         if not clean:

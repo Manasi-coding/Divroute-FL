@@ -68,20 +68,23 @@ def compress_layerwise_independent(
     }
 
 
-def compress_delta(delta: torch.Tensor, k_ratio: float, use_fp16: bool = False) -> dict:
-    """
-    Top-k sparsification.
-
-    Byte accounting:
-      k_ratio < 1.0  → sparse top-k format: int32 indices (4B) + float32 values (4B)
-                        → bytes_transmitted = k * 8
-      k_ratio = 1.0  → full model, no indices needed (plain float32)
-                        → bytes_transmitted = numel * 4
-    This avoids double-counting the FedAvg baseline (which uses k=1.0) against a
-    4-bytes/param reference in the saving% calculation.
-    """
+def compress_delta(
+    delta: torch.Tensor,
+    k_ratio: float,
+    use_fp16: bool = False,
+    *,
+    retained_count: int | None = None,
+) -> dict:
+    """Encode global Top-k with int32 indices and FP32 or FP16 values."""
     numel = delta.numel()
-    k = max(1, int(k_ratio * numel))
+    if retained_count is None:
+        k = max(1, int(k_ratio * numel))
+    else:
+        if type(retained_count) is not int or not 1 <= retained_count < numel:
+            raise ValueError("Retained count must be an integer in [1, numel).")
+        if use_fp16 or delta.dtype != torch.float32:
+            raise ValueError("Exact retained counts require sparse FP32 uploads.")
+        k = retained_count
 
     if k >= numel:
         # Full model — send as plain float32, no index overhead
@@ -89,33 +92,28 @@ def compress_delta(delta: torch.Tensor, k_ratio: float, use_fp16: bool = False) 
         if use_fp16:
             values = values.half()
         return {
-            "indices": None,  # signal: full-model (no sparse indices)
+            "indices": None,
             "values": values,
-            "bytes_transmitted": numel * 2
-            if use_fp16
-            else numel * 4,  # float32 only, no indices
+            "bytes_transmitted": numel * (2 if use_fp16 else 4),
             "total_params": numel,
         }
 
     _, indices = torch.topk(delta.abs(), k)
-    indices = indices.to(torch.int32)  # int32: 4 bytes each, covers up to 2B params
-    values = delta[indices.long()]  # int64 required for indexing
+    indices = indices.to(torch.int32)
+    values = delta[indices.long()]
     if use_fp16:
         values = values.half()
 
     return {
         "indices": indices,
         "values": values,
-        "bytes_transmitted": k * 6
-        if use_fp16
-        else k * 8,  # float32 values (4) + int32 indices (4)
+        "bytes_transmitted": k * (6 if use_fp16 else 8),
         "total_params": numel,
     }
 
 
 def reconstruct_delta(payload: dict) -> torch.Tensor:
     if payload["values"] is None:
-        # Tier 3 null packet
         return torch.zeros(payload["total_params"])
 
     values = payload["values"].float()
@@ -125,7 +123,7 @@ def reconstruct_delta(payload: dict) -> torch.Tensor:
         return values
     device = values.device  # infer device from payload — no CPU/GPU mismatch
     delta = torch.zeros(payload["total_params"], device=device)
-    delta[payload["indices"].long()] = values  # int32 -> int64 for indexing
+    delta[payload["indices"].long()] = values
     return delta
 
 
@@ -138,15 +136,18 @@ def apply_tiered_compression(
     layer_slices: list = None,
     error_buffer_tiers: dict = None,
     k_ratio_override: float = None,
+    *,
+    retained_count: int | None = None,
 ) -> dict:
-    """Compress an update using its tier or an explicit retention ratio.
-
-    Excluded Tier-3 clients clear their residual and send a null payload.
-    Included Tier-3 clients use the Tier-2 ratio. Error feedback carries the
-    momentum-scaled residual, optionally resetting it when the tier changes.
-    """
-    if tier == 3 and not getattr(config, "include_tier3_in_aggregation", False):
-        # clear buffer — stale residuals from prior active rounds must not persist
+    """Compress an update and carry its reconstruction error when enabled."""
+    excluded = tier == 3 and not getattr(config, "include_tier3_in_aggregation", False)
+    layerwise = getattr(config, "use_layerwise_topk", False)
+    tier_aware = getattr(config, "error_feedback_tier_aware", False)
+    if retained_count is not None and (
+        excluded or k_ratio_override is not None or layerwise or tier_aware
+    ):
+        raise ValueError("Exact retained counts require global Top-k and plain error feedback.")
+    if excluded:
         if error_buffers is not None and client_id is not None:
             error_buffers[client_id] = torch.zeros_like(delta)
         return {
@@ -159,53 +160,28 @@ def apply_tiered_compression(
     k1 = getattr(config, "active_k_ratio_tier1", config.k_ratio_tier1)
     k2 = getattr(config, "active_k_ratio_tier2", config.k_ratio_tier2)
     k_ratio = k1 if tier == 1 else k2
-    if (
-        k_ratio_override is not None
-    ):  # per-client ratio (DAGC-style allocation) replaces the tier ratio
+    if k_ratio_override is not None:
         k_ratio = k_ratio_override
 
+    feedback = config.use_error_feedback and error_buffers is not None and client_id is not None
+    effective_delta = delta
+    if feedback:
+        previous_tier = error_buffer_tiers.get(client_id) if error_buffer_tiers is not None else None
+        buffer = error_buffers.get(client_id)
+        if buffer is None or (tier_aware and previous_tier not in (None, tier)):
+            buffer = torch.zeros_like(delta)
+        effective_delta = delta + getattr(config, "error_feedback_momentum", 0.9) * buffer
+
     use_fp16 = getattr(config, "use_fp16_upload", False)
-
-    if getattr(config, "use_layerwise_topk", False) and layer_slices is not None:
-
-        def compress_fn(d, k):
-            return compress_layerwise_independent(d, layer_slices, k, use_fp16)
+    if layerwise and layer_slices is not None:
+        payload = compress_layerwise_independent(effective_delta, layer_slices, k_ratio, use_fp16)
     else:
+        payload = compress_delta(effective_delta, k_ratio, use_fp16, retained_count=retained_count)
 
-        def compress_fn(d, k):
-            return compress_delta(d, k, use_fp16)
-
-    if (
-        config.use_error_feedback
-        and error_buffers is not None
-        and client_id is not None
-    ):
-        tier_aware = getattr(config, "error_feedback_tier_aware", False)
-        if (
-            tier_aware
-            and error_buffer_tiers is not None
-            and error_buffer_tiers.get(client_id) is not None
-            and error_buffer_tiers.get(client_id) != tier
-        ):
-            # this client's compression target changed since its residual was
-            # accumulated -- start fresh rather than blend in a stale target
-            error_buffers[client_id] = torch.zeros_like(delta)
-
-        buf = (
-            error_buffers[client_id]
-            if client_id in error_buffers
-            else torch.zeros_like(delta)
-        )
-        effective_delta = delta + getattr(config, "error_feedback_momentum", 0.9) * buf
-        payload = compress_fn(effective_delta, k_ratio)
-        # residual = what was dropped + quantization error; carry it to next round
-        residual = effective_delta - reconstruct_delta(payload)
-        error_buffers[client_id] = residual
+    if feedback:
+        error_buffers[client_id] = effective_delta - reconstruct_delta(payload)
         if tier_aware and error_buffer_tiers is not None:
             error_buffer_tiers[client_id] = tier
-    else:
-        payload = compress_fn(delta, k_ratio)
-
     return payload
 
 

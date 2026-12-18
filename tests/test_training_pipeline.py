@@ -5,11 +5,14 @@ import copy
 import io
 import json
 import os
+import random
 from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import TensorDataset
@@ -21,6 +24,8 @@ from divroute_fl.compression import (
     reconstruct_delta,
 )
 from divroute_fl.config import Config
+from divroute_fl.logger import FLLogger
+from divroute_fl.replay import ReplayRun, prospective_schedule
 from divroute_fl.mechanism import dagc_k_ratios
 
 
@@ -28,6 +33,46 @@ def small_model(name, num_classes, bn_mode="default"):
     return nn.Sequential(
         nn.Flatten(), nn.Linear(48, 12), nn.ReLU(), nn.Linear(12, num_classes)
     )
+
+
+class ScriptedInterruption(Exception):
+    pass
+
+
+def scripted_client_update(self, global_sd, local_epochs, **options):
+    # Exercise the round loop and RNG recovery without a local optimizer step.
+    model = small_model(None, 10)
+    model.load_state_dict(global_sd)
+    with torch.no_grad():
+        scale = 0.001 * (1 + random.random() + np.random.random())
+        for parameter in model.parameters():
+            parameter.add_(torch.randn_like(parameter) * scale)
+    self._local_model = model
+    return {
+        "client_id": self.client_id,
+        "state_dict": model.state_dict(),
+        "num_samples": len(self.dataset),
+        "local_loss": scale,
+        "local_lr": client.get_local_lr(
+            self.local_lr, options["min_local_lr"],
+            options["round_num"], options["total_rounds"],
+        ),
+    }
+
+
+class AtomicLogTests(unittest.TestCase):
+    def test_failed_replace_preserves_committed_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.json"
+            logger = FLLogger(str(path))
+            logger.history = [{"round": 0}]
+            logger._flush()
+            logger.history.append({"round": 1})
+            with patch("divroute_fl.logger.os.replace", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    logger._flush()
+            self.assertEqual(json.loads(path.read_text()), [{"round": 0}])
+            self.assertEqual(list(Path(directory).iterdir()), [path])
 
 
 class CompressionTests(unittest.TestCase):
@@ -112,7 +157,10 @@ class TrainingTests(unittest.TestCase):
     def tearDownClass(cls):
         torch.set_num_threads(cls.previous_threads)
 
-    def run_training(self, directory, options, rounds=2, resume=False):
+    def run_training(
+        self, directory, options, rounds=2, resume=False, *, scripted=False,
+        interrupt=False, replay=None,
+    ):
         previous_dir = Path.cwd()
         captured = []
         real_server = main.FLServer
@@ -155,7 +203,25 @@ class TrainingTests(unittest.TestCase):
                 )
                 stack.enter_context(patch.object(main, "FLServer", TrackingServer))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-                main.run(cfg)
+                if scripted:
+                    stack.enter_context(patch.object(client.FLClient, "train", scripted_client_update))
+                    stack.enter_context(patch.object(
+                        main, "_raw_client_score",
+                        side_effect=lambda cfg, server, result, rnd, *_: (
+                            0.3 + result["client_id"] * 0.00001
+                            if 3 <= rnd < 7
+                            else (result["client_id"] + 1) * 0.1
+                        ),
+                    ))
+                if interrupt:
+                    save = main._save_checkpoint
+
+                    def save_and_interrupt(*args, **kwargs):
+                        save(*args, **kwargs)
+                        raise ScriptedInterruption
+
+                    stack.enter_context(patch.object(main, "_save_checkpoint", save_and_interrupt))
+                main.run(cfg, replay=replay)
             return (
                 json.loads(Path(cfg.log_path).read_text()),
                 copy.deepcopy(captured[-1].global_model.state_dict()),
@@ -200,6 +266,79 @@ class TrainingTests(unittest.TestCase):
             complete = self.run_training(directory, options, rounds=6)
             resumed = self.run_training(directory, options, rounds=6, resume=True)
             self.assert_same_run(complete, resumed)
+
+    def test_scripted_resume_preserves_rolling_routing(self):
+        options = dict(
+            threshold_mode="rolling_percentile",
+            rolling_window_size=3,
+            ema_beta=0.0,
+            routing_score="ema",
+            convergence_floor=0.001,
+            use_error_feedback=True,
+            enable_routing_diagnostics=True,
+        )
+        with tempfile.TemporaryDirectory() as uninterrupted, tempfile.TemporaryDirectory() as interrupted:
+            complete = self.run_training(uninterrupted, options, rounds=10, scripted=True)
+            with self.assertRaises(ScriptedInterruption):
+                self.run_training(interrupted, options, rounds=10, scripted=True, interrupt=True)
+            log_path = Path(interrupted) / "logs/run.json"
+            log = json.loads(log_path.read_text())
+            log["history"].append({"round": 5, "uncommitted": True})
+            log_path.write_text(json.dumps(log))
+            with self.assertRaisesRegex(ValueError, "planned round horizon"):
+                self.run_training(interrupted, options, rounds=11, resume=True, scripted=True)
+            with self.assertRaisesRegex(ValueError, "resolved config changed"):
+                self.run_training(
+                    interrupted, {**options, "rolling_window_size": 4},
+                    rounds=10, resume=True, scripted=True,
+                )
+            resumed = self.run_training(
+                interrupted, options, rounds=10, resume=True, scripted=True
+            )
+            self.assert_same_run(complete, resumed)
+            relative_checkpoint = Path("checkpoints/divroute_cifar10_seed42/latest.pt")
+            left, right = (
+                torch.load(Path(directory) / relative_checkpoint, weights_only=False)
+                for directory in (uninterrupted, interrupted)
+            )
+            for field in ("routing_state", "ema_scores", "error_buffer_tiers"):
+                self.assertEqual(left["main_loop_state"][field], right["main_loop_state"][field])
+            buffers = [ckpt["main_loop_state"]["error_buffers"] for ckpt in (left, right)]
+            self.assertEqual(buffers[0].keys(), buffers[1].keys())
+            for cid in buffers[0]:
+                torch.testing.assert_close(buffers[0][cid], buffers[1][cid], rtol=0, atol=0)
+            self.assertEqual(left["server_state"]["_rng_state"], right["server_state"]["_rng_state"])
+            self.assertEqual(left["rng_state"]["python"], right["rng_state"]["python"])
+            np.testing.assert_equal(left["rng_state"]["numpy"], right["rng_state"]["numpy"])
+
+    def test_prospective_replay_rounds_and_resume(self):
+        options = dict(gamma=1.0, use_divergence_weighting=False, use_error_feedback=True)
+        reference = ReplayRun("reference", "reference-test", "fixture")
+        with tempfile.TemporaryDirectory() as directory:
+            log, _, _ = self.run_training(
+                directory, options, rounds=6, scripted=True, replay=reference,
+            )
+        schedule = prospective_schedule(log["history"], rounds=6, clients_per_round=3)
+        for mode in ("flat", "random"):
+            replay = ReplayRun(
+                mode, f"{mode}-test", "fixture", schedule,
+                initial_model_sha256=log["metadata"]["initial_model_sha256"],
+            )
+            with tempfile.TemporaryDirectory() as full, tempfile.TemporaryDirectory() as split:
+                expected = self.run_training(full, options, rounds=6, scripted=True, replay=replay)
+                partial = self.run_training(
+                    split, options, rounds=6, scripted=True,
+                    replay=replace(replay, stop_after_round=5),
+                )
+                self.assertEqual(len(partial[0]["history"]), 5)
+                resumed = self.run_training(
+                    split, options, rounds=6, resume=True, scripted=True, replay=replay,
+                )
+            self.assert_same_run(expected, resumed)
+            actual = prospective_schedule(resumed[0]["history"], rounds=6, clients_per_round=3)
+            for expected_round, replayed_round in zip(schedule, actual):
+                self.assertEqual(expected_round.client_ids, replayed_round.client_ids)
+                self.assertEqual(expected_round.upload_bytes, replayed_round.upload_bytes)
 
 
 if __name__ == "__main__":

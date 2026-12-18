@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 from typing import Any, Dict, List, Optional
 
 
@@ -29,38 +30,31 @@ class FLLogger:
         total_mb: Optional[float] = None,
         cumulative_total_mb: Optional[float] = None,
         communication_savings: Optional[float] = None,
+        allocation: Optional[dict] = None,
     ) -> None:
         """Append round metrics and per-client communication counts, then flush the log."""
-        # upload (C->S): compressed payload bytes each client transmitted
         total_upload = sum(r.get("upload_bytes", 0) or 0 for r in client_results)
-        # download (S->C): full global model broadcast to every selected client
-        # (set by server.aggregate(); Tier-3 clients carry 0 since they were
-        #  initialised to 0 before aggregate() and never entered the loop)
         total_download = sum(r.get("download_bytes", 0) or 0 for r in client_results)
 
         entry = {
             "round": round_idx,
             "test_accuracy": round(test_accuracy, 4),
-            # backward-compat alias kept for existing plot/parse code
+            # Legacy parser alias.
             "total_bytes_transmitted": total_upload,
-            "total_upload_bytes": total_upload,  # C->S compressed bytes
-            "total_download_bytes": total_download,  # S->C full model bytes
+            "total_upload_bytes": total_upload,
+            "total_download_bytes": total_download,
             "delta_numel": delta_numel,
             "clients": [
                 {
                     "client_id": r["client_id"],
                     "divergence_score": r.get("divergence_score"),
                     "tier": r.get("tier"),
-                    "upload_bytes": r.get("upload_bytes"),  # C->S compressed
-                    "download_bytes": r.get("download_bytes"),  # S->C full model
-                    # keep legacy field so old log parsers still work
+                    "upload_bytes": r.get("upload_bytes"),
+                    "download_bytes": r.get("download_bytes"),
+                    # Legacy parser field.
                     "bytes_received": r.get("bytes_received"),
                     "aggregation_weight": r.get("aggregation_weight"),
-                    # local_train_acc: accuracy on the client's *training* loader
-                    #   (was "local_accuracy" — renamed to clarify it is not validation accuracy)
                     "local_train_acc": r.get("local_train_acc"),
-                    # local_val_acc: accuracy on the held-out val subset (test transform, no aug).
-                    #   None when local_val_fraction == 0.0 (diagnostic disabled).
                     "local_val_acc": r.get("local_val_acc"),
                     "grad_diag": (
                         grad_diagnostics.get(r["client_id"])
@@ -71,6 +65,8 @@ class FLLogger:
                 for r in client_results
             ],
         }
+        if allocation is not None:
+            entry["allocation"] = allocation
 
         if agg_update_norm is not None:
             entry["agg_update_norm"] = agg_update_norm
@@ -102,10 +98,27 @@ class FLLogger:
         self._flush()
 
     def _flush(self) -> None:
-        with open(self.log_path, "w", encoding="utf-8") as f:
-            if self.metadata:
-                json.dump(
-                    {"metadata": self.metadata, "history": self.history}, f, indent=2
-                )
-            else:
-                json.dump(self.history, f, indent=2)
+        payload = (
+            {"metadata": self.metadata, "history": self.history}
+            if self.metadata
+            else self.history
+        )
+        write_json_atomic(self.log_path, payload)
+
+
+def write_json_atomic(path, payload):
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=os.path.dirname(path) or ".",
+            delete=False,
+        ) as pending:
+            temp_path = pending.name
+            json.dump(payload, pending, indent=2)
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            os.unlink(temp_path)

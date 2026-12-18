@@ -2,6 +2,8 @@
 
 A PyTorch research simulator for client-dependent compression in federated learning. It compares divergence-based upload allocation with dense FedAvg, uniform compression, random allocation, reversed routing, and size-based allocation.
 
+The current journal research, implementation, and submission roadmap is in [DIVROUTE_JOURNAL_PLAN.md](DIVROUTE_JOURNAL_PLAN.md). It distinguishes historical findings from proposed experiments and preserves the original routing policy.
+
 ## Setup
 
 Use Python 3.10 or newer with a compatible PyTorch/torchvision installation. The experiments also use NumPy, SciPy, Matplotlib, scikit-learn, and Hugging Face `datasets` for FEMNIST. Dataset downloads and pretrained backbones require internet access on their first use.

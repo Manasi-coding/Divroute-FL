@@ -63,8 +63,10 @@ class FemnistDataset(Dataset):
         return self.x[i], self.y[i]
 
 
-def _load():
+def _load(revision=None):
     """Load the Hub dataset once per process and cache writer ids / labels."""
+    if _STATE.get("revision") != revision:
+        _STATE.clear()
     if "ds" not in _STATE:
         try:
             from datasets import load_dataset, disable_progress_bars
@@ -73,7 +75,8 @@ def _load():
                 "FEMNIST needs the Hugging Face `datasets` package: pip install datasets"
             ) from e
         disable_progress_bars()
-        ds = load_dataset(HF_NAME, split="train")
+        ds = load_dataset(HF_NAME, split="train", revision=revision)
+        _STATE["revision"] = revision
 
         assert ds.data.num_rows == len(ds), (
             "dataset has an index mapping; column read would misalign"
@@ -86,12 +89,12 @@ def _load():
     return _STATE["ds"], _STATE["writer"], _STATE["label"]
 
 
-def _writer_pools():
+def _writer_pools(revision=None):
     """(test_writers, train_pool): both sorted string arrays, disjoint.
     Cached: np.unique over the 814k string ids is slow and depends on nothing
     that varies between calls."""
     if "pools" not in _STATE:
-        _, writer, _ = _load()
+        _, writer, _ = _load(revision)
         uniq, counts = np.unique(writer, return_counts=True)  # sorted -> deterministic
         eligible = uniq[counts >= MIN_SAMPLES_PER_WRITER]
         rng = np.random.default_rng(TEST_WRITER_SEED)
@@ -103,18 +106,18 @@ def _writer_pools():
     return _STATE["pools"]
 
 
-def _gather(rows: np.ndarray):
+def _gather(rows: np.ndarray, revision=None):
     """Decode the given dataset rows to (uint8 images (N,28,28), labels)."""
-    ds, _, label = _load()
+    ds, _, label = _load(revision)
     sub = ds.select([int(r) for r in rows]).with_format("numpy")
     images = np.asarray(sub["image"], dtype=np.uint8)
     return images, label[rows]
 
 
-def get_femnist_client_datasets(num_clients: int, seed: int):
+def get_femnist_client_datasets(num_clients: int, seed: int, *, revision=None):
     """One FemnistDataset per client; each client is one real writer."""
-    _, writer, _ = _load()
-    test_writers, train_pool = _writer_pools()
+    _, writer, _ = _load(revision)
+    test_writers, train_pool = _writer_pools(revision)
     if num_clients > len(train_pool):
         raise ValueError(
             f"num_clients={num_clients} exceeds the {len(train_pool)} eligible "
@@ -127,7 +130,7 @@ def get_femnist_client_datasets(num_clients: int, seed: int):
     clients = []
     for w in chosen:
         rows = np.flatnonzero(writer == w)
-        clients.append(FemnistDataset(*_gather(rows)))
+        clients.append(FemnistDataset(*_gather(rows, revision)))
     sizes = [len(c) for c in clients]
     print(
         f"[init] FEMNIST: {num_clients} training writers (natural partition, seed {seed}); "
@@ -138,13 +141,13 @@ def get_femnist_client_datasets(num_clients: int, seed: int):
     return clients
 
 
-def get_femnist_test_dataset():
+def get_femnist_test_dataset(*, revision=None):
     """The fixed held-out-writers test set (identical for every seed)."""
+    _, writer, _ = _load(revision)
     if "test" not in _STATE:
-        _, writer, _ = _load()
-        test_writers, _ = _writer_pools()
+        test_writers, _ = _writer_pools(revision)
         rows = np.flatnonzero(np.isin(writer, test_writers))
-        _STATE["test"] = FemnistDataset(*_gather(rows))
+        _STATE["test"] = FemnistDataset(*_gather(rows, revision))
         print(
             f"[init] FEMNIST test set: {len(_STATE['test'])} samples from "
             f"{len(test_writers)} held-out writers"

@@ -1,4 +1,8 @@
-from .checkpointing import _restore_checkpoint, _save_checkpoint
+from .checkpointing import (
+    _checkpoint_config_digest,
+    _restore_checkpoint,
+    _save_checkpoint,
+)
 from .reporting import (
     _print_training_config,
     _print_routing_table,
@@ -8,6 +12,7 @@ from .reporting import (
     _post_aggregation_diagnostics,
     _print_client_details,
 )
+import hashlib
 import random
 
 import numpy as np
@@ -26,6 +31,7 @@ from .model import get_model
 from .client import FLClient
 from .server import FLServer
 from .logger import FLLogger
+from .replay import ReplayRun
 from .mechanism import update_ema, compute_decoupled_divergence
 from . import mechanism as _mech
 from .compression import get_adaptive_k_ratios
@@ -81,7 +87,7 @@ def _configure_fedavg(config):
         print("[init] *** FEDAVG BASELINE MODE — all DivRoute features disabled ***")
 
 
-def _build_training_components(config, device):
+def _build_training_components(config, device, dataset_revision=None):
     print(f"[init] loading {config.dataset_name.upper()} + building non-IID splits...")
     if config.local_val_fraction > 0.0:
         print(
@@ -109,10 +115,13 @@ def _build_training_components(config, device):
             model_name=config.model_name,
             partition_mode=getattr(config, "partition_mode", "dirichlet"),
             shards_per_client=getattr(config, "shards_per_client", 2),
+            dataset_revision=dataset_revision,
         )
         val_datasets = [None] * config.num_clients
     test_loader = DataLoader(
-        get_test_dataset(config.dataset_name, model_name=config.model_name),
+        get_test_dataset(
+            config.dataset_name, model_name=config.model_name, dataset_revision=dataset_revision
+        ),
         batch_size=256,
         shuffle=False,
         num_workers=0,
@@ -657,7 +666,21 @@ def _raw_client_score(
     return d_raw
 
 
-def run(config: Config | None = None) -> None:
+def _get_method_name(cfg: Config) -> str:
+    if getattr(cfg, "run_label", ""):
+        return cfg.run_label
+    if cfg.fedavg_baseline_mode:
+        if getattr(cfg, "fedzip_actual_mode", False):
+            return "fedzip"
+        if getattr(cfg, "fedsparse_lambda", 0.0) > 0.0:
+            return "fedsparse"
+        return "fedavg"
+    if getattr(cfg, "uniform_top5_mode", False):
+        return "uniform"
+    return "divroute"
+
+
+def run(config: Config | None = None, *, replay: ReplayRun | None = None) -> None:
     if config is None:
         config = Config()
 
@@ -670,7 +693,13 @@ def run(config: Config | None = None) -> None:
         print("GPU:", torch.cuda.get_device_name(0))
     print(f"[init] using device: {device}")
 
-    test_loader, server, clients = _build_training_components(config, device)
+    test_loader, server, clients = _build_training_components(
+        config, device, replay.dataset_revision if replay is not None else None
+    )
+    model_numel = (
+        sum(parameter.numel() for parameter in server.global_model.parameters())
+        if replay is not None else None
+    )
 
     logger_meta = {
         "alpha": config.alpha,
@@ -683,6 +712,15 @@ def run(config: Config | None = None) -> None:
         "clients_per_round": config.clients_per_round,
         "num_clients": config.num_clients,
     }
+    if replay is not None:
+        initial_model = hashlib.sha256()
+        for parameter in server.global_model.state_dict().values():
+            initial_model.update(parameter.detach().cpu().numpy().tobytes())
+        initial_digest = initial_model.hexdigest()
+        if replay.initial_model_sha256 and initial_digest != replay.initial_model_sha256:
+            raise ValueError("Initial model differs from the reference.")
+        logger_meta["initial_model_sha256"] = initial_digest
+        logger_meta["replay_identity"] = replay.identity
     logger = FLLogger(config.log_path, metadata=logger_meta)
     all_ids = list(range(config.num_clients))
 
@@ -737,26 +775,15 @@ def run(config: Config | None = None) -> None:
 
     import os
 
-    def _get_method_name(cfg: Config) -> str:
-        # run_label (if set) fully overrides the auto-derived name so each
-        # ablation experiment writes to its own isolated checkpoint directory.
-        if getattr(cfg, "run_label", ""):
-            return cfg.run_label
-        if cfg.fedavg_baseline_mode:
-            if getattr(cfg, "fedzip_actual_mode", False):
-                return "fedzip"
-            if getattr(cfg, "fedsparse_lambda", 0.0) > 0.0:
-                return "fedsparse"
-            return "fedavg"
-        if getattr(cfg, "uniform_top5_mode", False):
-            return "uniform"
-        return "divroute"
-
     _configure_ablation(config)
+    config_digest = _checkpoint_config_digest(
+        config, protocol_identity=replay.identity if replay is not None else None
+    )
 
     method_name = _get_method_name(config)
     save_checkpoint_dir = os.path.join(
-        "checkpoints", f"{method_name}_{config.dataset_name}_seed{config.seed}"
+        config.checkpoint_dir if replay is not None else "checkpoints",
+        f"{method_name}_{config.dataset_name}_seed{config.seed}",
     )
     latest_save_path = os.path.join(save_checkpoint_dir, "latest.pt")
 
@@ -767,6 +794,7 @@ def run(config: Config | None = None) -> None:
     latest_load_path = os.path.join(load_checkpoint_dir, "latest.pt")
 
     start_round = 0
+    legacy_resume = False
     should_resume = False
 
     if config.fresh:
@@ -796,14 +824,39 @@ def run(config: Config | None = None) -> None:
             cumulative_baseline_upload,
             _previous_global_delta,
             _tau_score_history,
+            routing_state,
+            legacy_resume,
         ) = _restore_checkpoint(
-            config, device, latest_load_path, method_name, server, clients, logger
+            config,
+            device,
+            latest_load_path,
+            method_name,
+            server,
+            clients,
+            logger,
+            config_digest,
+            require_versioned=replay is not None,
         )
+        if routing_state is not None:
+            _rolling_ema_history.extend(routing_state["rolling_ema_history"])
+            _last_tau_low, _last_tau_high = routing_state["last_thresholds"]
+            _previous_client_tiers = routing_state["previous_client_tiers"]
+            _diag_prev_tiers = routing_state["diag_prev_tiers"]
+            _diag_prev_ema_ranks = routing_state["diag_prev_ema_ranks"]
+            _diag_prev_raw_ranks = routing_state["diag_prev_raw_ranks"]
+            _diag_t1_seen = routing_state["diag_t1_seen"]
+            _diag_hist = routing_state["diag_hist"]
 
     acc: float | None = None  # set each round; guards summary when 0 rounds run
+    if replay is not None and replay.stop_after_round is not None:
+        if start_round >= replay.stop_after_round:
+            raise ValueError("Stop round has already been completed.")
 
     for rnd in range(start_round, config.num_rounds):
         selected = server.select_clients(all_ids)
+        if replay is not None and replay.mode != "reference":
+            if tuple(selected) != replay.schedule[rnd].client_ids:
+                raise ValueError(f"Reference participant order mismatch at round {rnd}")
         local_epochs = _get_local_epochs(rnd, config)
 
         results, global_sd = _train_selected_clients(
@@ -941,6 +994,9 @@ def run(config: Config | None = None) -> None:
             r["upload_bytes"] = 0  # compressed upload — set by server.aggregate()
             r["download_bytes"] = 0  # full-model download — set by server.aggregate()
 
+        if replay is not None:
+            replay.assign(rnd, selected, results, model_numel, config.seed)
+
         server.aggregate(
             results,
             error_buffers,
@@ -1028,6 +1084,10 @@ def run(config: Config | None = None) -> None:
             total_mb=total_bidir / 1e6,
             cumulative_total_mb=_temp_cumul_total / 1e6,
             communication_savings=saving_pct,
+            allocation=(
+                replay.record(rnd, selected, results, model_numel)
+                if replay is not None else None
+            ),
         )
         server.update_selection_weights(results)
 
@@ -1073,14 +1133,15 @@ def run(config: Config | None = None) -> None:
         _print_client_details(config, results, server, rnd, _grad_diags)
 
         completed_round = rnd + 1
-        if completed_round % 5 == 0:
+        if completed_round % 5 == 0 or (
+            replay is not None and completed_round == config.num_rounds
+        ):
             _save_checkpoint(
                 config,
                 server,
                 clients,
                 logger,
                 rnd,
-                completed_round,
                 method_name,
                 save_checkpoint_dir,
                 latest_save_path,
@@ -1100,8 +1161,23 @@ def run(config: Config | None = None) -> None:
                     if _previous_global_delta is not None
                     else None,
                     "_tau_score_history": _tau_score_history,
+                    "routing_state": {
+                        "rolling_ema_history": list(_rolling_ema_history),
+                        "last_thresholds": (_last_tau_low, _last_tau_high),
+                        "previous_client_tiers": _previous_client_tiers,
+                        "diag_prev_tiers": _diag_prev_tiers,
+                        "diag_prev_ema_ranks": _diag_prev_ema_ranks,
+                        "diag_prev_raw_ranks": _diag_prev_raw_ranks,
+                        "diag_t1_seen": _diag_t1_seen,
+                        "diag_hist": _diag_hist,
+                    },
                 },
+                config_digest,
+                legacy_resume,
             )
+
+        if replay is not None and completed_round == replay.stop_after_round:
+            break
 
     _print_run_summary(
         config,

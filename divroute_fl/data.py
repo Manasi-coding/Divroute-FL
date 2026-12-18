@@ -246,13 +246,15 @@ def get_client_datasets(
     model_name: str = None,
     partition_mode: str = "dirichlet",
     shards_per_client: int = 2,
+    *,
+    dataset_revision: str | None = None,
 ) -> List[Subset]:
     """Split a dataset's training set across clients."""
     _check_partition_mode(dataset_name, partition_mode)
     if _is_femnist(dataset_name):
         from .femnist_data import get_femnist_client_datasets
 
-        return get_femnist_client_datasets(num_clients, seed)
+        return get_femnist_client_datasets(num_clients, seed, revision=dataset_revision)
 
     transform = _make_train_transform(
         dataset_name, model_name
@@ -348,7 +350,9 @@ def get_client_datasets_with_val(
     return train_subsets, val_subsets
 
 
-def get_test_dataset(dataset_name: str = "cifar10", model_name: str = None) -> Dataset:
+def get_test_dataset(
+    dataset_name: str = "cifar10", model_name: str = None, *, dataset_revision=None
+) -> Dataset:
     """Return the test split for the requested dataset.
 
     Supported dataset_name values: "cifar10", "cifar100", "femnist" (fixed
@@ -363,7 +367,7 @@ def get_test_dataset(dataset_name: str = "cifar10", model_name: str = None) -> D
     if _is_femnist(dataset_name):
         from .femnist_data import get_femnist_test_dataset
 
-        return get_femnist_test_dataset()
+        return get_femnist_test_dataset(revision=dataset_revision)
     transform = _make_test_transform(
         dataset_name, model_name
     )  # no augmentation on test data

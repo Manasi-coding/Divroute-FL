@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import random
 
@@ -5,158 +7,142 @@ import numpy as np
 import torch
 
 
-def _restore_checkpoint(
-    config, device, latest_load_path, method_name, server, clients, logger
-):
-    print("[checkpoint]")
-    print(f"Resuming from checkpoint directory:\n{config.checkpoint_dir}")
-    print(f"Loaded checkpoint: {latest_load_path}")
-    print(f"Method: {method_name}")
-    print(f"Dataset: {config.dataset_name}")
-    print(f"Seed: {config.seed}")
+_SCHEMA_VERSION = 1
 
-    checkpoint = torch.load(latest_load_path, map_location=device, weights_only=False)
 
-    # Safety/compatibility checks
-    if checkpoint["method_name"] != method_name:
-        raise ValueError(
-            f"Incompatible checkpoint: method mismatch. Checkpoint={checkpoint['method_name']}, Expected={method_name}"
-        )
-    if checkpoint["dataset_name"] != config.dataset_name:
-        raise ValueError(
-            f"Incompatible checkpoint: dataset mismatch. Checkpoint={checkpoint['dataset_name']}, Expected={config.dataset_name}"
-        )
-    if checkpoint["model_name"] != config.model_name:
-        raise ValueError(
-            f"Incompatible checkpoint: model mismatch. Checkpoint={checkpoint['model_name']}, Expected={config.model_name}"
-        )
-    if checkpoint["seed"] != config.seed:
-        raise ValueError(
-            f"Incompatible checkpoint: seed mismatch. Checkpoint={checkpoint['seed']}, Expected={config.seed}"
-        )
+def _checkpoint_config_digest(config, *, protocol_identity=None):
+    operational = {"checkpoint_dir", "fresh", "resume", "log_path", "skip_plot_prompt"}
+    settings = {key: value for key, value in vars(config).items() if key not in operational}
+    if protocol_identity is not None:
+        settings["protocol_identity"] = protocol_identity
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode("utf-8")).hexdigest()
 
-    checkpoint_config = checkpoint["config"]
-    for field in ["num_clients", "clients_per_round", "local_lr", "alpha"]:
-        checkpoint_val = getattr(checkpoint_config, field, None)
-        expected_val = getattr(config, field, None)
-        if checkpoint_val != expected_val:
-            raise ValueError(
-                f"Incompatible checkpoint: config field '{field}' mismatch. Checkpoint={checkpoint_val}, Expected={expected_val}"
-            )
 
-    # Restore dynamically adapted configuration state
-    config.tau_low = checkpoint_config.tau_low
-    config.tau_high = checkpoint_config.tau_high
-    config.k_ratio_tier1 = checkpoint_config.k_ratio_tier1
-    config.k_ratio_tier2 = checkpoint_config.k_ratio_tier2
+def _validate_checkpoint(checkpoint, config, method_name, config_digest):
+    version = checkpoint.get("schema_version")
+    if version is not None:
+        if version != _SCHEMA_VERSION:
+            raise ValueError(f"Unsupported checkpoint schema: {version}")
+        if checkpoint["num_rounds"] != config.num_rounds:
+            raise ValueError("Incompatible checkpoint: planned round horizon changed.")
+        if checkpoint["config_digest"] != config_digest:
+            raise ValueError("Incompatible checkpoint: resolved config changed.")
 
-    # Restore RNG states (robust across PyTorch versions)
-    _restore_rng_state(checkpoint)
-
-    # Restore server state
-    server.global_model.load_state_dict(checkpoint["global_model_state_dict"])
-    server.selection_weights = checkpoint["server_state"]["selection_weights"]
-    server.global_delta = checkpoint["server_state"]["global_delta"]
-    if server.global_delta is not None:
-        server.global_delta = server.global_delta.to(device)
-    server._rng.bit_generator.state = checkpoint["server_state"]["_rng_state"]
-    server._momentum_buf = checkpoint["server_state"]["_momentum_buf"]
-    if server._momentum_buf is not None:
-        server._momentum_buf = server._momentum_buf.to(device)
-
-    # Restore client states
-    checkpoint_client_irw = checkpoint["client_states"]["irw_norms"]
-    for client in clients:
-        if client.client_id in checkpoint_client_irw:
-            client._irw_norms = checkpoint_client_irw[client.client_id]
-
-    # Restore main loop state
-    ema_scores = checkpoint["main_loop_state"]["ema_scores"]
-    _pg_last_round = checkpoint["main_loop_state"].get("_pg_last_round", {})
-    error_buffers = {
-        k: v.to(device)
-        for k, v in checkpoint["main_loop_state"]["error_buffers"].items()
+    expected = {
+        "method_name": method_name,
+        "dataset_name": config.dataset_name,
+        "model_name": config.model_name,
+        "seed": config.seed,
     }
-    error_buffer_tiers = checkpoint["main_loop_state"].get("error_buffer_tiers", {})
-    _baseline_bpr = checkpoint["main_loop_state"]["_baseline_bpr"]
-    cumulative_divroute_download = checkpoint["main_loop_state"][
-        "cumulative_divroute_download"
-    ]
-    cumulative_baseline_download = checkpoint["main_loop_state"][
-        "cumulative_baseline_download"
-    ]
-    cumulative_upload = checkpoint["main_loop_state"]["cumulative_upload"]
-    cumulative_baseline_upload = checkpoint["main_loop_state"][
-        "cumulative_baseline_upload"
-    ]
+    for field, value in expected.items():
+        _check_match(field, checkpoint[field], value)
 
-    _prev_delta_ckpt = checkpoint["main_loop_state"].get("_previous_global_delta", None)
-    if _prev_delta_ckpt is not None:
-        _previous_global_delta = _prev_delta_ckpt.to(device)
-    else:
-        _previous_global_delta = None
-    _tau_score_history = checkpoint["main_loop_state"].get("_tau_score_history", [])
+    saved_config = checkpoint["config"]
+    for field in ("num_clients", "clients_per_round", "local_lr", "alpha"):
+        _check_match(field, getattr(saved_config, field, None), getattr(config, field, None))
 
-    # Restore logger history
+
+def _check_match(field, saved, expected):
+    if saved != expected:
+        raise ValueError(
+            f"Incompatible checkpoint: {field} mismatch. "
+            f"Checkpoint={saved}, Expected={expected}"
+        )
+
+
+def _restore_checkpoint(
+    config, device, latest_load_path, method_name, server, clients, logger, config_digest,
+    *, require_versioned=False,
+):
+    checkpoint = torch.load(latest_load_path, map_location=device, weights_only=False)
+    _validate_checkpoint(checkpoint, config, method_name, config_digest)
+
+    versioned = checkpoint.get("schema_version") is not None
+    legacy_resume = not versioned or checkpoint.get("legacy_resume", False)
+    if require_versioned and legacy_resume:
+        raise ValueError("Prospective runs require a checkpoint with complete routing state.")
+    if legacy_resume:
+        print("[resume] Warning: run history includes an incomplete legacy checkpoint.")
+
+    state = checkpoint["main_loop_state"]
+    routing_state = state["routing_state"] if versioned else None
+    _restore_rng_state(checkpoint["rng_state"], strict=versioned)
+    _restore_training_state(checkpoint, config, server, clients)
+
     logger.history = checkpoint["logger_history"]
     logger._flush()
 
     start_round = checkpoint["round_num"] + 1
-    print(f"Resuming from round {start_round}/{config.num_rounds}")
+    print(f"[checkpoint] Loaded {latest_load_path}. Resuming round {start_round}/{config.num_rounds}")
     return (
         start_round,
-        ema_scores,
-        _pg_last_round,
-        error_buffers,
-        error_buffer_tiers,
-        _baseline_bpr,
-        cumulative_divroute_download,
-        cumulative_baseline_download,
-        cumulative_upload,
-        cumulative_baseline_upload,
-        _previous_global_delta,
-        _tau_score_history,
+        state["ema_scores"],
+        state.get("_pg_last_round", {}),
+        state["error_buffers"],
+        state.get("error_buffer_tiers", {}),
+        state["_baseline_bpr"],
+        state["cumulative_divroute_download"],
+        state["cumulative_baseline_download"],
+        state["cumulative_upload"],
+        state["cumulative_baseline_upload"],
+        state.get("_previous_global_delta"),
+        state.get("_tau_score_history", []),
+        routing_state,
+        legacy_resume,
     )
 
 
-def _restore_rng_state(checkpoint):
-    try:
-        random.setstate(checkpoint["rng_state"]["python"])
-    except Exception as e:
-        print(f"[resume] Warning: could not restore Python RNG ({e})")
+def _restore_training_state(checkpoint, config, server, clients):
+    saved_config = checkpoint["config"]
+    for field in ("tau_low", "tau_high", "k_ratio_tier1", "k_ratio_tier2"):
+        setattr(config, field, getattr(saved_config, field))
 
-    try:
-        np.random.set_state(checkpoint["rng_state"]["numpy"])
-    except Exception as e:
-        print(f"[resume] Warning: could not restore NumPy RNG ({e})")
+    server.global_model.load_state_dict(checkpoint["global_model_state_dict"])
+    state = checkpoint["server_state"]
+    server.selection_weights = state["selection_weights"]
+    server.global_delta = state["global_delta"]
+    server._rng.bit_generator.state = state["_rng_state"]
+    server._momentum_buf = state["_momentum_buf"]
 
-    # torch.load(..., map_location=device) above moves these RNG-state tensors
-    # onto the GPU, but set_rng_state / set_rng_state_all only accept CPU
-    # uint8 tensors -- hence the explicit .cpu().
-    try:
-        cpu_state = checkpoint["rng_state"]["torch_cpu"]
+    norms = checkpoint["client_states"]["irw_norms"]
+    for client in clients:
+        if client.client_id in norms:
+            client._irw_norms = norms[client.client_id]
 
-        if not isinstance(cpu_state, torch.Tensor):
-            cpu_state = torch.tensor(cpu_state, dtype=torch.uint8)
 
-        torch.set_rng_state(cpu_state.cpu().to(torch.uint8))
-    except Exception as e:
-        print(f"[resume] Warning: could not restore CPU RNG ({e}), continuing...")
+def _restore_rng_state(state, *, strict):
+    for key, setter in (
+        ("python", random.setstate),
+        ("numpy", np.random.set_state),
+        ("torch_cpu", _restore_cpu_rng),
+        ("torch_cuda", _restore_cuda_rng),
+    ):
+        try:
+            if key == "torch_cuda":
+                setter(state.get(key, []), strict)
+            else:
+                setter(state[key])
+        except Exception as exc:
+            if strict:
+                raise
+            print(f"[resume] Warning: could not restore {key} RNG ({exc})")
 
-    try:
-        if torch.cuda.is_available():
-            cuda_state = checkpoint["rng_state"].get("torch_cuda", [])
 
-            if cuda_state:
-                fixed_states = []
-                for state in cuda_state:
-                    if not isinstance(state, torch.Tensor):
-                        state = torch.tensor(state, dtype=torch.uint8)
-                    fixed_states.append(state.cpu().to(torch.uint8))
+def _restore_cpu_rng(state):
+    torch.set_rng_state(_cpu_rng_tensor(state))
 
-                torch.cuda.set_rng_state_all(fixed_states)
-    except Exception as e:
-        print(f"[resume] Warning: could not restore CUDA RNG ({e}), continuing...")
+
+def _restore_cuda_rng(states, strict):
+    device_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if strict and len(states) != device_count:
+        raise ValueError("Incompatible checkpoint: CUDA RNG device count changed.")
+    if device_count and states:
+        torch.cuda.set_rng_state_all([_cpu_rng_tensor(state) for state in states])
+
+
+def _cpu_rng_tensor(state):
+    # Checkpoint tensors load on the training device; RNG setters need CPU bytes.
+    return torch.as_tensor(state, dtype=torch.uint8, device="cpu")
 
 
 def _save_checkpoint(
@@ -165,13 +151,15 @@ def _save_checkpoint(
     clients,
     logger,
     rnd,
-    completed_round,
     method_name,
     save_checkpoint_dir,
     latest_save_path,
     main_loop_state,
+    config_digest,
+    legacy_resume,
 ):
     os.makedirs(save_checkpoint_dir, exist_ok=True)
+    completed_round = rnd + 1
 
     client_irw_norms = {client.client_id: client._irw_norms for client in clients}
 
@@ -185,6 +173,9 @@ def _save_checkpoint(
     }
 
     checkpoint = {
+        "schema_version": _SCHEMA_VERSION,
+        "config_digest": config_digest,
+        "legacy_resume": legacy_resume,
         "round_num": rnd,
         "num_rounds": config.num_rounds,
         "seed": config.seed,
